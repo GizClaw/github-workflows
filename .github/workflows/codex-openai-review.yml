@@ -756,6 +756,8 @@ jobs:
           GENERATION_REUSED: ${{ steps.prepare_diff.outputs.reused }}
           LFS_CONTEXT_FILE: ${{ steps.lfs_context.outputs.manifest }}
           ACTION_SOURCE_MANIFEST: ${{ steps.action_sources.outputs.manifest }}
+          REVIEWER_WORKFLOW_REF: ${{ job.workflow_ref }}
+          REVIEWER_WORKFLOW_SHA: ${{ job.workflow_sha }}
           RESUMED_SESSION_ID: ${{ steps.restore_session.outputs.session_id }}
           MODEL: ${{ env.REVIEW_MODEL }}
           EFFORT: ${{ env.REVIEW_EFFORT }}
