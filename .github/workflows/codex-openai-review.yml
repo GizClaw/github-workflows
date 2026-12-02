@@ -78,10 +78,18 @@ on:
         required: false
         default: ''
         type: string
+      openai-key-sops-path:
+        description: Optional repository-relative SOPS JSON file with an OPENAI_API_KEY field.
+        required: false
+        default: ''
+        type: string
     secrets:
       OPENAI_API_KEY:
-        description: OpenAI API key supplied explicitly by the calling repository.
-        required: true
+        description: OpenAI API key supplied explicitly by callers without SOPS.
+        required: false
+      SOPS_AGE_KEY:
+        description: Age identity for decrypting openai-key-sops-path.
+        required: false
     outputs:
       review:
         description: Structured JSON result produced by the OpenAI review job.
@@ -597,14 +605,25 @@ jobs:
           node
           "$REVIEWER_SOURCE_DIR/.github/scripts/pr-readiness/prepare.mjs"
 
+      - name: Load OpenAI API key from the caller's SOPS file
+        id: sops_api_key
+        if: inputs.openai-key-sops-path != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALLER_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          KEY_FILE: ${{ inputs.openai-key-sops-path }}
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+        run: bash "$REVIEWER_SOURCE_DIR/.github/scripts/pr-review/openai-key-sops.sh"
+
       - name: Require OpenAI API key
         id: api_key
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
         run: |
           if [ -z "$OPENAI_API_KEY" ]; then
-            echo "::error title=Missing OPENAI_API_KEY::Pass the required OPENAI_API_KEY organization secret explicitly from the calling workflow."
-            echo "failure_reason=The calling repository did not provide its required OPENAI_API_KEY secret." >> "$GITHUB_OUTPUT"
+            echo "::error title=Missing OPENAI_API_KEY::Configure the caller's OpenAI credential."
+            echo "failure_reason=The calling repository did not provide a usable OpenAI credential." >> "$GITHUB_OUTPUT"
             exit 1
           fi
 
@@ -613,7 +632,7 @@ jobs:
         continue-on-error: true
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
           REPOSITORY_ID: ${{ github.repository_id }}
         with:
           script: |
@@ -647,7 +666,7 @@ jobs:
       - name: Restore and authenticate the previous PR review session
         id: restore_session
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
           EXPECTED_ARTIFACT_ID: ${{ steps.download_session.outcome == 'success' && steps.find_session.outputs.artifact_id || '' }}
           EXPECTED_RUN_ID: ${{ steps.find_session.outputs.run_id }}
           EXPECTED_CODEX_VERSION: ${{ inputs.codex-version }}
@@ -724,7 +743,7 @@ jobs:
         id: codex_bootstrap
         uses: openai/codex-action@52fe01ec70a42f454c9d2ebd47598f9fd6893d56 # v1
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          openai-api-key: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
           allow-users: '*'
           codex-version: ${{ inputs.codex-version }}
           codex-home: ${{ env.CODEX_HOME }}
@@ -967,7 +986,7 @@ jobs:
         if: steps.prepare_session.outputs.ready == 'true'
         continue-on-error: true
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
         run: node "$REVIEWER_SOURCE_DIR/.github/scripts/pr-review/session-artifacts.mjs" sign
 
       - name: Upload updated PR review session

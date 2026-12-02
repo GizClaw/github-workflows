@@ -16,7 +16,10 @@ only the `uses` reference from the local path to the protected release:
 uses: GizClaw/github-workflows/.github/workflows/codex-openai-review.yml@latest
 ```
 
-It must pass an `OPENAI_API_KEY` Actions secret explicitly. Set
+Pass an `OPENAI_API_KEY` Actions secret explicitly, or on Linux set
+`openai-key-sops-path` to a repository-relative `.json.sops` file containing
+`OPENAI_API_KEY` and pass the repository secret `SOPS_AGE_KEY`. The reviewer
+reads the encrypted file at the caller workflow's commit. Set
 `review-instructions`, `issue-review-instructions`, and
 `pr-readiness-instructions` in the caller to match the repository's trusted
 policy. The shared reviewer always uses `gpt-6.1-sol` with Light (`low`) reasoning
