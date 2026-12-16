@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: Linux runner label for all jobs in the review workflow.
+        description: Ephemeral single-job Linux runner label for all jobs in the review workflow.
         required: false
         default: gizclaw-orbstack-arm64
         type: string
@@ -621,7 +621,7 @@ jobs:
         continue-on-error: true
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          OPENAI_API_KEY: magpie
+          OPENAI_API_KEY: ${{ steps.api_key.outputs.responses_api_endpoint }}
           REPOSITORY_ID: ${{ github.repository_id }}
         with:
           script: |
@@ -655,7 +655,7 @@ jobs:
       - name: Restore and authenticate the previous PR review session
         id: restore_session
         env:
-          OPENAI_API_KEY: magpie
+          OPENAI_API_KEY: ${{ steps.api_key.outputs.responses_api_endpoint }}
           EXPECTED_ARTIFACT_ID: ${{ steps.download_session.outcome == 'success' && steps.find_session.outputs.artifact_id || '' }}
           EXPECTED_RUN_ID: ${{ steps.find_session.outputs.run_id }}
           EXPECTED_CODEX_VERSION: ${{ inputs.codex-version }}
@@ -727,6 +727,8 @@ jobs:
               ;;
           esac
 
+      # Runner pods (ARC scale sets) are ephemeral and destroyed after each job,
+      # so drop-sudo cannot affect subsequent runs.
       - name: Ensure setfacl is available for drop-sudo
         run: |
           set -euo pipefail
@@ -986,7 +988,7 @@ jobs:
         if: steps.prepare_session.outputs.ready == 'true'
         continue-on-error: true
         env:
-          OPENAI_API_KEY: magpie
+          OPENAI_API_KEY: ${{ steps.api_key.outputs.responses_api_endpoint }}
         run: node "$REVIEWER_SOURCE_DIR/.github/scripts/pr-review/session-artifacts.mjs" sign
 
       - name: Upload updated PR review session
