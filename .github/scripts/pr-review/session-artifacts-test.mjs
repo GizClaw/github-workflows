@@ -342,7 +342,7 @@ test("workflow downloads before restore/prepare and gates snapshot upload on aut
   assert.match(restore, /EXPECTED_RUN_ID:.*steps\.find_session\.outputs\.run_id/);
   assert.match(restore, /session-artifacts\.mjs["']? restore/);
   assert.match(authenticate, /if:.*steps\.prepare_session\.outputs\.ready == 'true'/);
-  assert.match(authenticate, /OPENAI_API_KEY:.*secrets\.OPENAI_API_KEY/);
+  assert.match(authenticate, /OPENAI_API_KEY:\s*\$\{\{\s*steps\.api_key\.outputs\.responses_api_endpoint\s*\}\}/);
   assert.match(authenticate, /session-artifacts\.mjs["']? sign/);
   assert.match(upload, /if:.*steps\.authenticate_session\.outcome == 'success'/);
   assert.match(upload, /name:.*steps\.authenticate_session\.outputs\.artifact_name/);

@@ -4,9 +4,9 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: Linux runner label for all jobs in the review workflow.
+        description: Ephemeral single-job Linux runner label for all jobs in the review workflow.
         required: false
-        default: ubuntu-latest
+        default: gizclaw-orbstack-arm64
         type: string
       model:
         description: Deprecated compatibility input; the shared reviewer always uses gpt-6.1-sol.
@@ -79,16 +79,16 @@ on:
         default: ''
         type: string
       openai-key-sops-path:
-        description: Optional repository-relative SOPS JSON file with an OPENAI_API_KEY field.
+        description: Deprecated legacy input (ignored; self-hosted runner uses CODEX_RESPONSES_API_ENDPOINT).
         required: false
         default: ''
         type: string
     secrets:
       OPENAI_API_KEY:
-        description: OpenAI API key supplied explicitly by callers without SOPS.
+        description: Deprecated legacy secret (ignored; self-hosted runner uses CODEX_RESPONSES_API_ENDPOINT).
         required: false
       SOPS_AGE_KEY:
-        description: Age identity for decrypting openai-key-sops-path.
+        description: Deprecated legacy secret (ignored; self-hosted runner uses CODEX_RESPONSES_API_ENDPOINT).
         required: false
     outputs:
       review:
@@ -605,34 +605,23 @@ jobs:
           node
           "$REVIEWER_SOURCE_DIR/.github/scripts/pr-readiness/prepare.mjs"
 
-      - name: Load OpenAI API key from the caller's SOPS file
-        id: sops_api_key
-        if: inputs.openai-key-sops-path != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CALLER_WORKFLOW_SHA: ${{ github.workflow_sha }}
-          KEY_FILE: ${{ inputs.openai-key-sops-path }}
-          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
-        run: bash "$REVIEWER_SOURCE_DIR/.github/scripts/pr-review/openai-key-sops.sh"
-
-      - name: Require OpenAI API key
+      - name: Resolve runner Responses API endpoint
         id: api_key
-        env:
-          OPENAI_API_KEY: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
         run: |
-          if [ -z "$OPENAI_API_KEY" ]; then
-            echo "::error title=Missing OPENAI_API_KEY::Configure the caller's OpenAI credential."
-            echo "failure_reason=The calling repository did not provide a usable OpenAI credential." >> "$GITHUB_OUTPUT"
+          if [ -z "${CODEX_RESPONSES_API_ENDPOINT:-}" ]; then
+            echo "::error title=Missing CODEX_RESPONSES_API_ENDPOINT::Runner environment is missing CODEX_RESPONSES_API_ENDPOINT."
+            echo "failure_reason=Runner environment is missing CODEX_RESPONSES_API_ENDPOINT." >> "$GITHUB_OUTPUT"
             exit 1
           fi
+          echo "::add-mask::$CODEX_RESPONSES_API_ENDPOINT"
+          echo "responses_api_endpoint=$CODEX_RESPONSES_API_ENDPOINT" >> "$GITHUB_OUTPUT"
 
       - name: Find the previous authenticated session for this PR
         id: find_session
         continue-on-error: true
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          OPENAI_API_KEY: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
+          OPENAI_API_KEY: ${{ steps.api_key.outputs.responses_api_endpoint }}
           REPOSITORY_ID: ${{ github.repository_id }}
         with:
           script: |
@@ -666,7 +655,7 @@ jobs:
       - name: Restore and authenticate the previous PR review session
         id: restore_session
         env:
-          OPENAI_API_KEY: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
+          OPENAI_API_KEY: ${{ steps.api_key.outputs.responses_api_endpoint }}
           EXPECTED_ARTIFACT_ID: ${{ steps.download_session.outcome == 'success' && steps.find_session.outputs.artifact_id || '' }}
           EXPECTED_RUN_ID: ${{ steps.find_session.outputs.run_id }}
           EXPECTED_CODEX_VERSION: ${{ inputs.codex-version }}
@@ -738,17 +727,28 @@ jobs:
               ;;
           esac
 
+      # Runner pods (ARC scale sets) are ephemeral and destroyed after each job,
+      # so drop-sudo cannot affect subsequent runs.
+      - name: Ensure setfacl is available for drop-sudo
+        run: |
+          set -euo pipefail
+          if ! command -v setfacl >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends acl
+          fi
+
       # A reusable diff checkpoint may still need a fresh native conversation.
       - name: Bootstrap Codex and its protected API proxy
         id: codex_bootstrap
-        uses: openai/codex-action@52fe01ec70a42f454c9d2ebd47598f9fd6893d56 # v1
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
         with:
-          openai-api-key: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
+          openai-api-key: magpie
+          responses-api-endpoint: ${{ steps.api_key.outputs.responses_api_endpoint }}
           allow-users: '*'
           codex-version: ${{ inputs.codex-version }}
           codex-home: ${{ env.CODEX_HOME }}
-          permission-profile: ${{ runner.environment == 'github-hosted' && ':read-only' || '' }}
-          safety-strategy: ${{ runner.environment == 'self-hosted' && 'read-only' || 'drop-sudo' }}
+          permission-profile: ':read-only'
+          safety-strategy: drop-sudo
 
       - name: Review pending diff chunks in the PR session
         id: run_review
@@ -988,7 +988,7 @@ jobs:
         if: steps.prepare_session.outputs.ready == 'true'
         continue-on-error: true
         env:
-          OPENAI_API_KEY: ${{ inputs.openai-key-sops-path == '' && secrets.OPENAI_API_KEY || steps.sops_api_key.outputs.key }}
+          OPENAI_API_KEY: ${{ steps.api_key.outputs.responses_api_endpoint }}
         run: node "$REVIEWER_SOURCE_DIR/.github/scripts/pr-review/session-artifacts.mjs" sign
 
       - name: Upload updated PR review session
