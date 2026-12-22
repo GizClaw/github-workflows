@@ -169,7 +169,8 @@ for (const mode of ["sync", "async"]) {
   }
 }
 
-// Async retry recovery after transient timeout (including process-group orphan cleanup) and verified-cache skip.
+// Async retry recovery after transient timeout (including SIGTERM-resistant descendant
+// with ignored stdio after wrapper exits on SIGTERM) and verified-cache skip.
 {
   const f = fixture();
   try {
@@ -178,6 +179,7 @@ for (const mode of ["sync", "async"]) {
     const payloadsFile = path.join(stateDir, "payloads.json");
     fs.writeFileSync(payloadsFile, JSON.stringify({ [sha(f.before)]: f.before, [sha(f.after)]: f.after }));
     const childPidFile = path.join(stateDir, "grandchild.pid");
+    const retryAliveFile = path.join(stateDir, "grandchild-alive-on-retry.txt");
     const fakeGit = writeFakeGit(f.temporary, `
       import fs from "node:fs";
       import path from "node:path";
@@ -193,9 +195,24 @@ for (const mode of ["sync", "async"]) {
       const data = payloads[oid];
       const dest = path.join(storage, "objects", oid.slice(0, 2), oid.slice(2, 4), oid);
       if (oid === ${JSON.stringify(sha(f.before))} && attempt === 1) {
-        const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+        const readyFile = path.join(${JSON.stringify(stateDir)}, "grandchild.ready");
+        const grandchild = spawn(
+          process.execPath,
+          ["-e", "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(" + JSON.stringify(readyFile) + ", '1'); setInterval(() => {}, 1000);"],
+          { stdio: "ignore" },
+        );
         fs.writeFileSync(${JSON.stringify(childPidFile)}, String(grandchild.pid));
+        // Exit wrapper immediately on SIGTERM while the SIGTERM-resistant descendant stays in the process group.
+        process.on("SIGTERM", () => process.exit(143));
         setInterval(() => {}, 1000);
+      } else if (oid === ${JSON.stringify(sha(f.before))} && attempt === 2) {
+        const grandchildPid = Number(fs.readFileSync(${JSON.stringify(childPidFile)}, "utf8"));
+        let aliveAtRetryStart = true;
+        try { process.kill(grandchildPid, 0); } catch { aliveAtRetryStart = false; }
+        fs.writeFileSync(${JSON.stringify(retryAliveFile)}, String(aliveAtRetryStart));
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, data);
+        process.stdout.write(data);
       } else if (oid === ${JSON.stringify(sha(f.after))} && attempt === 1) {
         // Simulate file written to storage right before a transient exit failure.
         fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -214,9 +231,9 @@ for (const mode of ["sync", "async"]) {
       server: "https://github.com",
       repository: "GizClaw/deploy",
       gitBin: fakeGit,
-      objectTimeoutMs: 250,
+      objectTimeoutMs: 1500,
       retryDelayMs: 20,
-      killGraceMs: 100,
+      killGraceMs: 150,
       maxAttempts: 3,
       concurrency: 2,
     };
@@ -228,14 +245,13 @@ for (const mode of ["sync", "async"]) {
     // Confirm the hanging attempt was retried once and the already-verified object skipped re-fetching.
     assert.equal(Number(fs.readFileSync(path.join(stateDir, `${sha(f.before)}.count`), "utf8")), 2);
     assert.equal(Number(fs.readFileSync(path.join(stateDir, `${sha(f.after)}.count`), "utf8")), 1);
-    // Confirm the grandchild process in the timed-out process group was terminated.
+    assert.equal(fs.existsSync(path.join(stateDir, "grandchild.ready")), true, "grandchild should have installed its SIGTERM handler before timeout");
+    // Confirm the SIGTERM-resistant descendant had already been SIGKILLed before attempt 2 started.
+    assert.equal(fs.readFileSync(retryAliveFile, "utf8"), "false", "SIGTERM-resistant descendant was still alive when retry started");
     const grandchildPid = Number(fs.readFileSync(childPidFile, "utf8"));
     let alive = true;
-    for (let i = 0; i < 20; i++) {
-      try { process.kill(grandchildPid, 0); } catch { alive = false; break; }
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.equal(alive, false, "timed-out git lfs smudge left an orphan grandchild process");
+    try { process.kill(grandchildPid, 0); } catch { alive = false; }
+    assert.equal(alive, false, "timed-out git lfs smudge left a SIGTERM-resistant orphan descendant");
   } finally { fs.rmSync(f.temporary, { recursive: true, force: true }); }
 }
 

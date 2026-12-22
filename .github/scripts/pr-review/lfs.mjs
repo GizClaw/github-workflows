@@ -272,17 +272,58 @@ function fetchObjects({
   }
 }
 
+function isProcessGroupAlive(pid) {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== "ESRCH";
+  }
+}
+
 function terminateProcessGroup(child, killGraceMs) {
+  const pid = child.pid;
+  const useGroup = process.platform !== "win32" && Number.isInteger(pid) && pid > 0;
   const send = (sig) => {
-    if (process.platform !== "win32" && child.pid > 0) {
-      try { process.kill(-child.pid, sig); return; } catch { /* Fall back to direct child kill. */ }
+    if (useGroup) {
+      try { process.kill(-pid, sig); return; } catch { /* Fall back to direct child kill. */ }
     }
     try { child.kill(sig); } catch { /* Process already exited. */ }
   };
   send("SIGTERM");
-  const killTimer = setTimeout(() => send("SIGKILL"), killGraceMs);
-  killTimer.unref?.();
-  return killTimer;
+  if (!useGroup) {
+    return new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+      const killTimer = setTimeout(() => send("SIGKILL"), killGraceMs);
+      killTimer.unref?.();
+      child.once("close", () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+    });
+  }
+  return new Promise((resolve) => {
+    const pollMs = Math.min(50, Math.max(10, Math.floor(killGraceMs / 4)));
+    const deadline = Date.now() + killGraceMs;
+    let hardKillSent = false;
+    let hardKillDeadline = 0;
+    const check = () => {
+      if (!isProcessGroupAlive(pid)) { resolve(); return; }
+      const now = Date.now();
+      if (!hardKillSent) {
+        if (now >= deadline) {
+          hardKillSent = true;
+          hardKillDeadline = now + 500;
+          send("SIGKILL");
+        }
+      } else if (now >= hardKillDeadline) {
+        resolve();
+        return;
+      }
+      setTimeout(check, pollMs);
+    };
+    setTimeout(check, pollMs);
+  });
 }
 
 function delay(ms, signal) {
@@ -318,14 +359,13 @@ function smudgeObjectAsync({
     let aborted = false;
     let exceeded = false;
     let bytes = 0;
-    let killTimer = null;
+    let terminationPromise = null;
     const hash = crypto.createHash("sha256");
     const stderrChunks = [];
     let stderrBytes = 0;
 
     const cleanup = () => {
       clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener("abort", onAbort);
     };
 
@@ -344,7 +384,7 @@ function smudgeObjectAsync({
     };
 
     const stopChild = () => {
-      if (!killTimer) killTimer = terminateProcessGroup(child, killGraceMs);
+      if (!terminationPromise) terminationPromise = terminateProcessGroup(child, killGraceMs);
     };
 
     const onAbort = () => {
@@ -385,30 +425,35 @@ function smudgeObjectAsync({
     });
 
     child.on("close", (code, exitSignal) => {
-      const stderr = redactDiagnostics(Buffer.concat(stderrChunks).toString("utf8"), secrets);
-      if (aborted) { fail(new Error("aborted")); return; }
-      if (timedOut) {
-        const suffix = stderr ? `; ${stderr}` : "";
-        fail(new Error(`timed out after ${Math.round(timeout / 1000)}s${suffix}`));
-        return;
-      }
-      if (exceeded) {
-        fail(new Error("Git LFS downloaded content does not match its pointer (exceeded expected size)"));
-        return;
-      }
-      if (code !== 0) {
-        const parts = [];
-        if (exitSignal) parts.push(`signal ${exitSignal}`);
-        if (code !== null && code !== undefined) parts.push(`exit ${code}`);
-        if (stderr) parts.push(stderr);
-        fail(new Error(parts.join("; ") || "unknown git lfs smudge failure"));
-        return;
-      }
-      if (bytes !== object.size || hash.digest("hex") !== object.oid) {
-        fail(new Error("Git LFS downloaded content does not match its pointer"));
-        return;
-      }
-      succeed();
+      cleanup();
+      const finish = () => {
+        const stderr = redactDiagnostics(Buffer.concat(stderrChunks).toString("utf8"), secrets);
+        if (aborted) { fail(new Error("aborted")); return; }
+        if (timedOut) {
+          const suffix = stderr ? `; ${stderr}` : "";
+          fail(new Error(`timed out after ${Math.round(timeout / 1000)}s${suffix}`));
+          return;
+        }
+        if (exceeded) {
+          fail(new Error("Git LFS downloaded content does not match its pointer (exceeded expected size)"));
+          return;
+        }
+        if (code !== 0) {
+          const parts = [];
+          if (exitSignal) parts.push(`signal ${exitSignal}`);
+          if (code !== null && code !== undefined) parts.push(`exit ${code}`);
+          if (stderr) parts.push(stderr);
+          fail(new Error(parts.join("; ") || "unknown git lfs smudge failure"));
+          return;
+        }
+        if (bytes !== object.size || hash.digest("hex") !== object.oid) {
+          fail(new Error("Git LFS downloaded content does not match its pointer"));
+          return;
+        }
+        succeed();
+      };
+      if (terminationPromise) terminationPromise.finally(finish);
+      else finish();
     });
   });
 }
